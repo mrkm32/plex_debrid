@@ -169,7 +169,19 @@ def _default_recommender_config() -> dict[str, Any]:
     }
 
 
-def load_recommender_config(config_path: Path | None = None) -> dict[str, Any]:
+AI_ENV_KEY_MAP = {
+    "gemini": "GEMINI_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+}
+
+
+def _env_api_key_for_provider(provider: str) -> str:
+    env_var = AI_ENV_KEY_MAP.get((provider or "").lower())
+    return os.environ.get(env_var, "").strip() if env_var else ""
+
+
+def load_recommender_config(config_path: Path | None = None, *, include_env: bool = True) -> dict[str, Any]:
     path = config_path or RECOMMENDER_CONFIG_PATH
     base = _default_recommender_config()
     with _config_lock:
@@ -198,6 +210,8 @@ def load_recommender_config(config_path: Path | None = None) -> dict[str, Any]:
     base["ai_provider"] = provider
     if not base.get("ai_model"):
         base["ai_model"] = AI_MODEL_PRESETS[provider]["default"]
+    if include_env and not str(base.get("ai_api_key") or "").strip():
+        base["ai_api_key"] = _env_api_key_for_provider(provider)
     return base
 
 
@@ -206,7 +220,7 @@ def save_recommender_config(
     config_path: Path | None = None,
 ) -> dict[str, Any]:
     path = config_path or RECOMMENDER_CONFIG_PATH
-    current = load_recommender_config(path)
+    current = load_recommender_config(path, include_env=False)
 
     with _config_lock:
         if "ai_provider" in updates:
@@ -247,7 +261,7 @@ def save_recommender_config(
         except Exception:
             pass
 
-    return current
+    return load_recommender_config(path, include_env=True)
 
 
 def mask_api_key(key: str) -> str:

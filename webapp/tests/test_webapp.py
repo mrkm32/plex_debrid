@@ -23,7 +23,7 @@ from webapp.ai_recommender import (
     test_ai_connection as check_ai_connection,
 )
 from webapp.alldebrid_client import AllDebridClient
-from webapp.config import load_recommender_config, save_recommender_config
+from webapp.config import load_recommender_config, public_config, save_recommender_config
 from webapp.db import WatchNightDB
 from webapp.netflix_import import parse_netflix_csv
 from webapp.server import create_app
@@ -417,3 +417,24 @@ def test_ai_error_sanitizes_api_key() -> None:
         res = check_ai_connection("gemini", "gemini-3.8-flash", "MY_SUPER_SECRET_KEY")
         assert res["ok"] is False
         assert "MY_SUPER_SECRET_KEY" not in res["error"]
+
+
+def test_recommender_config_env_fallback_never_persists_to_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaEnvInjectedKey9876")
+    cfg_path = tmp_path / "rec_env.json"
+
+    saved = save_recommender_config(
+        {"ai_provider": "gemini", "taste_notes": {"mark": "Sci-fi"}},
+        config_path=cfg_path,
+    )
+    assert saved["ai_api_key"] == "AIzaEnvInjectedKey9876"
+    assert load_recommender_config(cfg_path)["ai_api_key"] == "AIzaEnvInjectedKey9876"
+
+    pub = public_config(config_path=cfg_path)
+    assert pub["has_api_key"] is True
+    assert pub["api_key_hint"] == "...9876"
+
+    raw_on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert raw_on_disk["ai_api_key"] == ""
