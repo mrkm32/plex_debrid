@@ -1759,3 +1759,35 @@ AUDIT SUMMARY:
 
 Sync completed successfully!
 ======================================================================
+Trakt Collection & AllDebrid Sync Audit - 2026-10-31 04:00:03
+Mode: APPLY (Changes will be executed)
+======================================================================
+
+0. Running log maintenance (30-day active retention, 6-month archive)...
+[Log Rotation] plex_debrid.log: 321445 -> 321445 lines retained (30d). Archived: 0 lines.
+[Log Rotation] sync_maintenance.log: 919 -> 886 lines retained (30d).
+
+1. Fetching AllDebrid magnets...
+   Found 153 active/ready magnets.
+
+2. Fetching Trakt Collection...
+   Found 33 shows and 17 movies in Trakt Collection.
+
+3. Reconciling library...
+
+----------------------------------------------------------------------
+AUDIT SUMMARY:
+  • Phantom Movies in Trakt (missing from AllDebrid): 0
+  • Shows with Phantom Episodes in Trakt: 1
+  • Redundant Magnet Duplicates in AllDebrid: 0
+----------------------------------------------------------------------
+
+[!] Shows with Phantom Episodes in Trakt Collection (not in AllDebrid):
+    - Crime Beat: S1 (13 eps: E1-E13), S2 (15 eps: E1-E15), S4 (26 eps: E1-E26), S5 (20 eps: E1-E26), S6 (23 eps: E1-E26), S7 (24 eps: E1-E26)
+
+4. Executing Removals...
+[Trakt Sync] Successfully removed 0 phantom movies and 121 phantom episodes from Trakt Collection.
+[AllDebrid] No duplicates to clean.
+
+Sync completed successfully!
+======================================================================
