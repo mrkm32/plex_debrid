@@ -397,6 +397,8 @@ FodyWeavers.xsd
 # JetBrains Rider
 *.sln.iml
 settings.json
+.trakt_tokens.json
+.trakt_tokens.lock
 .last_sync_date
 recommender_config.json
 webapp/data/

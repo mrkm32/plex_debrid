@@ -31,7 +31,8 @@ An automated background media aggregation and stream-resolution daemon running o
 ├── settings.json                    # Application credentials, library IDs & scraper rules
 ├── recommender_config.json          # Local WatchNight AI provider, taste notes & preferences (gitignored)
 ├── alerts_config.json               # Alert notification webhook settings
-├── reauth_trakt.py                  # Standalone Trakt OAuth refresh/re-authorization helper
+├── reauth_trakt.py                  # Standalone Trakt OAuth device re-auth & headless --refresh CLI
+├── .trakt_tokens.json               # Persisted Trakt OAuth access/refresh tokens & expiry (gitignored, 0600)
 ├── base/                            # Core service primitives
 ├── content/                         # Content providers (Plex, Trakt, Overseerr)
 ├── debrid/                          # Debrid service adapters (RealDebrid, AllDebrid)
@@ -50,6 +51,7 @@ An automated background media aggregation and stream-resolution daemon running o
 │   ├── tests/                       # Automated pytest suite
 │   └── data/                        # SQLite DB & cached poster images (gitignored)
 ├── scripts/                         # Maintenance automation
+│   ├── trakt_auth.py                # Shared cross-process Trakt OAuth refresh_token manager
 │   ├── sync_trakt_alldebrid.py      # Automated Trakt ↔ AllDebrid sync runner
 │   ├── rotate_logs.py               # Log maintenance and rotation utility
 │   └── alerts.py                    # Alert dispatch utility
@@ -65,7 +67,7 @@ An automated background media aggregation and stream-resolution daemon running o
 |---|---------|-------------|--------|
 | F1 | Continuous Debrid Daemon | Real-time scraper and debrid cache resolver | ACTIVE (`com.plexdebrid.daemon`) |
 | F2 | Daily Scheduled Sync | Automated 4:00 AM Trakt and AllDebrid sync | ACTIVE (`com.plexdebrid.daily-sync`) |
-| F3 | Trakt Re-Authorization | Dedicated OAuth reauth tool (`reauth_trakt.py`) | ACTIVE |
+| F3 | Trakt Re-Authorization | Device OAuth (`reauth_trakt.py`) + automatic headless `refresh_token` rotation (`scripts/trakt_auth.py`) | ACTIVE |
 | F4 | Automated Log Rotation | Daily archiving of `sync_maintenance.log` to keep storage lean | ACTIVE (`scripts/rotate_logs.py`) |
 | F5 | Discord/Webhook Alerts | Status and failure alerts dispatched on sync interruptions | ACTIVE (`scripts/alerts.py`) |
 | F6 | WatchNight Couple PWA | Dual-profile AI recommender, match deck, Netflix import & 1-tap Infuse bridge | ACTIVE (`com.plexdebrid.webapp`) |
@@ -83,5 +85,7 @@ An automated background media aggregation and stream-resolution daemon running o
   * `com.plexdebrid.webapp.plist`: WatchNight web app on port `8787` (`http://Marks-Mac-mini.local:8787`).
 
 ### 2. Maintenance & Re-Authentication Runbook
-* If Trakt tokens expire, run: `python3 /Users/markmatthews/plex_debrid/reauth_trakt.py`.
+* Trakt OAuth access tokens expire every 24 hours and are automatically rotated via `refresh_token` in `.trakt_tokens.json` (shared across `main.py`, `webapp`, and `scripts/sync_trakt_alldebrid.py` via `scripts/trakt_auth.py`).
+* To check or force a headless token refresh manually: `python3 /Users/markmatthews/plex_debrid/reauth_trakt.py --refresh` (or `--force-refresh`).
+* If a refresh token is missing or revoked, re-run interactive device OAuth once: `python3 /Users/markmatthews/plex_debrid/reauth_trakt.py`.
 * Logs are viewable in `sync_maintenance.log` and `plex_debrid.log`.

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import argparse
 import sys
 import os
 import time
@@ -6,23 +7,31 @@ import json
 import subprocess
 import requests
 
-CLIENT_ID = "pHbVNzLR5da9P4-GODsYtV6rZohyyhyLgCH73LQK6R0"
-CLIENT_SECRET = "5Jmd-x75KhP2BXaouHosxkoITiz7gR5fPDVc2ERTrDA"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
-ALERTS_STATE_PATH = os.path.join(BASE_DIR, ".alerts_state.json")
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from scripts.trakt_auth import (
+    ALERTS_STATE_PATH,
+    SETTINGS_PATH,
+    TOKEN_STATE_PATH,
+    TRAKT_CLIENT_ID as CLIENT_ID,
+    TRAKT_CLIENT_SECRET as CLIENT_SECRET,
+    clear_trakt_401_alert,
+    ensure_fresh_token,
+    is_rate_limited_response,
+    save_token_state,
+    update_settings_trakt_token,
+)
+
 DAEMON_LABEL = "com.plexdebrid.daemon"
 DAEMON_PLIST = os.path.expanduser(f"~/Library/LaunchAgents/{DAEMON_LABEL}.plist")
+ACTIVATE_URL = "https://auth.trakt.tv/activate"
 
 
 def _is_rate_limited(resp):
     """Return True for Trakt 429 or Cloudflare Error 1015 (HTTP 403/429)."""
-    if resp.status_code == 429:
-        return True
-    if resp.status_code == 403:
-        body = resp.text.lower()
-        return "1015" in body or "rate limited" in body
-    return False
+    return is_rate_limited_response(resp)
 
 
 def _wait_for_rate_limit(resp, context="request"):
@@ -46,7 +55,70 @@ def _wait_for_rate_limit(resp, context="request"):
         remaining -= step
 
 
-def main():
+def _copy_to_clipboard(text):
+    """Copy text to the macOS clipboard via pbcopy, returning True on success."""
+    try:
+        subprocess.run(
+            ["pbcopy"],
+            input=text,
+            text=True,
+            check=True,
+            capture_output=True,
+        )
+        return True
+    except Exception as e:
+        print(f"[!] Could not copy code to clipboard: {e}")
+        return False
+
+
+def _open_in_chrome(url):
+    """Open url in Google Chrome via macOS open, returning True on success."""
+    try:
+        subprocess.run(
+            ["open", "-a", "Google Chrome", url],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return True
+    except Exception as e:
+        print(f"[!] Could not open Google Chrome: {e}")
+        return False
+
+
+def _run_headless_refresh(force=False):
+    """Proactively or forcibly refresh the stored Trakt OAuth token headlessly."""
+    res = ensure_fresh_token(force=force)
+    if not res.ok:
+        print(f"[!] Trakt token refresh failed: {res.error}")
+        return 1
+    expires_at = (res.state or {}).get("expires_at")
+    ttl_hours = max(0.0, (float(expires_at) - time.time()) / 3600.0) if expires_at else 24.0
+    if res.refreshed:
+        print(f"[✓] Refreshed Trakt token for '{res.username}' (expires in ~{ttl_hours:.1f}h).")
+    else:
+        print(f"[✓] Trakt token for '{res.username}' is still fresh (expires in ~{ttl_hours:.1f}h).")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="plex_debrid Trakt OAuth re-authorization and token refresh")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Headlessly check and refresh the Trakt access token if near expiry",
+    )
+    group.add_argument(
+        "--force-refresh",
+        action="store_true",
+        help="Headlessly force an immediate refresh_token rotation without browser login",
+    )
+    args = parser.parse_args(argv)
+
+    if args.refresh or args.force_refresh:
+        sys.exit(_run_headless_refresh(force=args.force_refresh))
+
     print("\n" + "=" * 60)
     print("plex_debrid Trakt Re-Authorization")
     print("=" * 60)
@@ -94,14 +166,19 @@ def main():
 
     device_code = data["device_code"]
     user_code = data["user_code"]
-    verification_url = data.get("verification_url", "https://trakt.tv/activate")
     expires_in = data.get("expires_in", 600)
     interval = data.get("interval", 6)
 
+    copied = _copy_to_clipboard(user_code)
+    opened = _open_in_chrome(ACTIVATE_URL)
+
+    url_note = " (opened in Google Chrome)" if opened else ""
+    code_note = " (copied to clipboard)" if copied else ""
+
     print("\n" + "*" * 60)
     print(f" ACTION REQUIRED:")
-    print(f" 1. Go to: {verification_url}")
-    print(f" 2. Enter code: {user_code}")
+    print(f" 1. Go to: {ACTIVATE_URL}{url_note}")
+    print(f" 2. Enter code: {user_code}{code_note}")
     print(f" 3. Make sure you are logged into Trakt as 'mrkm32'")
     print(f" 4. Click 'Authorize'")
     print("*" * 60 + "\n")
@@ -116,6 +193,7 @@ def main():
 
     start_time = time.time()
     access_token = None
+    token_data = None
 
     while time.time() - start_time < expires_in:
         time.sleep(interval)
@@ -185,22 +263,23 @@ def main():
     except Exception as e:
         print(f"Warning: Could not fetch username: {e}. Defaulting to 'mrkm32'.")
 
+    # Persist full token payload (including refresh_token) for headless auto-refresh
+    try:
+        saved_state = save_token_state(token_data or {"access_token": access_token}, username=username)
+        ttl_hours = max(1, round(int(saved_state.get("expires_in", 86400)) / 3600))
+        has_refresh = bool(saved_state.get("refresh_token"))
+        if has_refresh:
+            print(f"[✓] Saved refresh_token to {TOKEN_STATE_PATH} (expires in ~{ttl_hours}h; auto-refresh enabled).")
+        else:
+            print(f"[!] Saved {TOKEN_STATE_PATH}, but Trakt did not return a refresh_token.")
+    except Exception as e:
+        print(f"[!] Failed to save {TOKEN_STATE_PATH}: {e}")
+        sys.exit(1)
+
     # Update settings.json
     print(f"Updating {SETTINGS_PATH}...")
     try:
-        with open(SETTINGS_PATH, "r") as f:
-            settings = json.load(f)
-
-        # Update Trakt users
-        settings["Trakt users"] = [[username, access_token]]
-        settings["Trakt library user"] = [username, access_token]
-        settings["Trakt refresh user"] = [username, access_token]
-        if "mrkm32's watchlist" in settings.get("Trakt lists", []):
-            settings["Trakt lists"] = [f"{username}'s watchlist"]
-
-        with open(SETTINGS_PATH, "w") as f:
-            json.dump(settings, f, indent=4)
-
+        update_settings_trakt_token(username, access_token)
         print("[✓] settings.json updated successfully.")
     except Exception as e:
         print(f"[!] Failed to update settings.json: {e}")
@@ -208,14 +287,8 @@ def main():
 
     # Clear trakt_401 alert state so future alerts work cleanly
     try:
-        if os.path.exists(ALERTS_STATE_PATH):
-            with open(ALERTS_STATE_PATH, "r") as f:
-                alert_state = json.load(f)
-            if "trakt_401" in alert_state:
-                alert_state.pop("trakt_401", None)
-                with open(ALERTS_STATE_PATH, "w") as f:
-                    json.dump(alert_state, f, indent=2)
-                print("[✓] Cleared trakt_401 cooldown state in .alerts_state.json.")
+        if clear_trakt_401_alert():
+            print("[✓] Cleared trakt_401 cooldown state in .alerts_state.json.")
     except Exception as e:
         print(f"Warning: Could not update .alerts_state.json: {e}")
 

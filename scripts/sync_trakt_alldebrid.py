@@ -17,6 +17,8 @@ import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(SCRIPT_DIR)
+if PROJECT_DIR not in sys.path:
+    sys.path.insert(0, PROJECT_DIR)
 SETTINGS_FILE = os.path.join(PROJECT_DIR, 'settings.json')
 TRAKT_CLIENT_ID = 'pHbVNzLR5da9P4-GODsYtV6rZohyyhyLgCH73LQK6R0'
 
@@ -48,15 +50,31 @@ def get_alldebrid_magnets(apikey):
         print(f"[Error] Failed to fetch AllDebrid magnets: {e}")
     return []
 
-def get_trakt_collection(token):
+def _trakt_get_with_refresh(url, token, timeout=25):
+    """GET a Trakt endpoint, retrying once if an expired token refreshes headlessly."""
     headers = {
         'trakt-api-key': TRAKT_CLIENT_ID,
         'trakt-api-version': '2',
         'Authorization': f'Bearer {token}'
     }
+    r = requests.get(url, headers=headers, timeout=timeout)
+    if r.status_code == 401:
+        try:
+            from scripts.trakt_auth import ensure_fresh_token
+            res = ensure_fresh_token(force=True, failed_access_token=token)
+            if res.ok and res.access_token:
+                headers['Authorization'] = f'Bearer {res.access_token}'
+                r = requests.get(url, headers=headers, timeout=timeout)
+                return r, res.access_token
+        except Exception:
+            pass
+    return r, token
+
+
+def get_trakt_collection(token):
     shows, movies = [], []
     try:
-        r_shows = requests.get('https://api.trakt.tv/sync/collection/shows?extended=metadata', headers=headers, timeout=25)
+        r_shows, token = _trakt_get_with_refresh('https://api.trakt.tv/sync/collection/shows?extended=metadata', token, timeout=25)
         if r_shows.status_code == 200:
             shows = r_shows.json()
         elif r_shows.status_code == 401:
@@ -70,7 +88,7 @@ def get_trakt_collection(token):
         print(f"[Error] Failed to fetch Trakt shows collection: {e}")
 
     try:
-        r_movies = requests.get('https://api.trakt.tv/sync/collection/movies?extended=metadata', headers=headers, timeout=25)
+        r_movies, token = _trakt_get_with_refresh('https://api.trakt.tv/sync/collection/movies?extended=metadata', token, timeout=25)
         if r_movies.status_code == 200:
             movies = r_movies.json()
         elif r_movies.status_code == 401:
@@ -393,6 +411,15 @@ def main():
         sys.exit(1)
 
     token = trakt_users[0][1]
+    try:
+        from scripts.trakt_auth import ensure_fresh_token
+        auth_res = ensure_fresh_token(force=False)
+        if auth_res.ok and auth_res.access_token:
+            token = auth_res.access_token
+            if auth_res.refreshed:
+                print("[Auth] Proactively refreshed Trakt access token before sync.")
+    except Exception:
+        pass
 
     print("=" * 70)
     print(f"Trakt Collection & AllDebrid Sync Audit - {time.strftime('%Y-%m-%d %H:%M:%S')}")
@@ -450,6 +477,12 @@ def main():
 
     if apply_mode:
         print("\n4. Executing Removals...")
+        try:
+            refreshed_users = load_settings().get('Trakt users', [])
+            if refreshed_users and len(refreshed_users[0]) >= 2 and refreshed_users[0][1]:
+                token = refreshed_users[0][1]
+        except Exception:
+            pass
         execute_trakt_removal(token, phantom_movies, phantom_shows)
         if args.clean_duplicates:
             execute_alldebrid_cleanup(apikey, duplicate_magnets)

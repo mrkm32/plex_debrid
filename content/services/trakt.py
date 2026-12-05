@@ -142,6 +142,93 @@ _last_watchlist_poll = 0
 MIN_WATCHLIST_POLL_INTERVAL = 30
 _show_seasons_cache = {}
 SHOW_SEASONS_CACHE_TTL = 1800
+_last_token_check_ts = 0.0
+_last_token_file_mtime = 0.0
+
+def _get_trakt_auth():
+    import sys
+    project_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if project_dir not in sys.path:
+        sys.path.insert(0, project_dir)
+    from scripts import trakt_auth
+    return trakt_auth
+
+def _apply_access_token(new_token, username=None):
+    global current_user, users
+    if not new_token:
+        return
+    if isinstance(current_user, list) and len(current_user) >= 2:
+        if not username or not current_user[0] or current_user[0] == username:
+            current_user[1] = new_token
+    if isinstance(users, list):
+        for u in users:
+            if isinstance(u, list) and len(u) >= 2:
+                if not username or u[0] == username:
+                    u[1] = new_token
+    if 'library' in globals():
+        lib_user = getattr(library, 'user', None)
+        if isinstance(lib_user, list) and len(lib_user) >= 2:
+            if not username or lib_user[0] == username:
+                lib_user[1] = new_token
+        refresh_cls = getattr(library, 'refresh', None)
+        ref_user = getattr(refresh_cls, 'user', None) if refresh_cls is not None else None
+        if isinstance(ref_user, list) and len(ref_user) >= 2:
+            if not username or ref_user[0] == username:
+                ref_user[1] = new_token
+
+def _sync_or_refresh_token(force=False, failed_token=None):
+    global _last_token_check_ts, _last_token_file_mtime, _auth_failed_until
+    try:
+        trakt_auth = _get_trakt_auth()
+    except Exception:
+        return False
+
+    token_path = trakt_auth.TOKEN_STATE_PATH
+    try:
+        mtime = os.path.getmtime(token_path) if os.path.exists(token_path) else 0.0
+    except OSError:
+        mtime = 0.0
+
+    now = time.time()
+    if not force and mtime == _last_token_file_mtime and (now - _last_token_check_ts) < 60:
+        return False
+    _last_token_check_ts = now
+
+    state = trakt_auth.load_token_state(token_path)
+    if not state:
+        _last_token_file_mtime = mtime
+        return False
+
+    if not force and mtime != _last_token_file_mtime:
+        _last_token_file_mtime = mtime
+        disk_token = state.get("access_token") or ""
+        cur_token = current_user[1] if isinstance(current_user, list) and len(current_user) >= 2 else ""
+        if disk_token and not trakt_auth.token_needs_refresh(state, margin_seconds=60):
+            if disk_token != cur_token:
+                _apply_access_token(disk_token, state.get("username"))
+                _auth_failed_until = 0
+                ui_print("[trakt] synced refreshed OAuth access token from disk.")
+                return True
+
+    if force or trakt_auth.token_needs_refresh(state):
+        res = trakt_auth.ensure_fresh_token(force=force, failed_access_token=failed_token)
+        try:
+            _last_token_file_mtime = os.path.getmtime(token_path) if os.path.exists(token_path) else mtime
+        except OSError:
+            _last_token_file_mtime = mtime
+        if res.ok and res.access_token:
+            _apply_access_token(res.access_token, res.username)
+            _auth_failed_until = 0
+            if res.refreshed:
+                ui_print("[trakt] refreshed OAuth access token automatically.")
+            else:
+                ui_print("[trakt] synced refreshed OAuth access token from disk.")
+            return True
+        if not res.ok and force and res.error:
+            ui_print(f"[trakt] warning: automatic OAuth token refresh failed: {res.error}")
+
+    _last_token_file_mtime = mtime
+    return False
 
 def logerror(response):
     global _last_401_log_time, _rate_limit_until, _auth_failed_until
@@ -176,14 +263,24 @@ def logerror(response):
             ui_print("[trakt] error: " + str(response.content), debug=ui_settings.debug)
 
 def get(url):
+    is_oauth = '/oauth/' in url
+    if not is_oauth and time.time() >= _rate_limit_until:
+        _sync_or_refresh_token(force=False)
     now = time.time()
     if now < _rate_limit_until or now < _auth_failed_until:
         return None, None
     try:
-        response = session.get(url, headers={
+        used_token = current_user[1]
+        req_headers = {
             'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_11_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/50.0.2661.102 Safari/537.36',
             'Content-type': "application/json", "trakt-api-key": client_id, "trakt-api-version": "2",
-            "Authorization": "Bearer " + current_user[1]}, timeout=15)
+            "Authorization": "Bearer " + used_token}
+        response = session.get(url, headers=req_headers, timeout=15)
+        if response.status_code == 401 and not is_oauth:
+            if _sync_or_refresh_token(force=True, failed_token=used_token):
+                retry_headers = dict(req_headers)
+                retry_headers["Authorization"] = "Bearer " + current_user[1]
+                response = session.get(url, headers=retry_headers, timeout=15)
         logerror(response)
         header = response.headers
         if response.status_code != 200:
@@ -195,7 +292,10 @@ def get(url):
     return response, header
 
 def post(url, data):
-    if '/oauth/device/' not in url:
+    is_oauth = '/oauth/' in url
+    if not is_oauth:
+        if time.time() >= _rate_limit_until:
+            _sync_or_refresh_token(force=False)
         now = time.time()
         if now < _rate_limit_until or now < _auth_failed_until:
             return None
@@ -206,9 +306,17 @@ def post(url, data):
             "trakt-api-key": client_id,
             "trakt-api-version": "2"
         }
+        used_token = None
         if 'current_user' in globals() and len(current_user) > 1 and current_user[1] is not None:
-            headers["Authorization"] = "Bearer " + str(current_user[1])
+            used_token = str(current_user[1])
+            headers["Authorization"] = "Bearer " + used_token
         response = session.post(url, headers=headers, data=data, timeout=15)
+        if response.status_code == 401 and not is_oauth:
+            if _sync_or_refresh_token(force=True, failed_token=used_token):
+                retry_headers = dict(headers)
+                if 'current_user' in globals() and len(current_user) > 1 and current_user[1] is not None:
+                    retry_headers["Authorization"] = "Bearer " + str(current_user[1])
+                response = session.post(url, headers=retry_headers, data=data, timeout=15)
         logerror(response)
         if response.status_code not in (200, 201):
             return None

@@ -103,12 +103,17 @@ class TraktClient:
         url = path if path.startswith("http") else f"{TRAKT_BASE}{path}"
         last_resp: requests.Response | None = None
         last_exc: Exception | None = None
-        for attempt in range(3):
+        attempt = 0
+        refreshed_this_call = False
+        while attempt < 3:
+            req_headers = self._headers()
+            auth_header = req_headers.get("Authorization", "")
+            used_token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
             try:
                 resp = self.session.request(
                     method,
                     url,
-                    headers=self._headers(),
+                    headers=req_headers,
                     params=params,
                     json=json_body,
                     timeout=timeout,
@@ -122,9 +127,19 @@ class TraktClient:
                         pass
                     self.session = requests.Session()
                     time.sleep(0.6)
+                    attempt += 1
                     continue
                 raise
             last_resp = resp
+            if resp.status_code == 401 and not refreshed_this_call and self.settings_path is None:
+                refreshed_this_call = True
+                try:
+                    from scripts.trakt_auth import ensure_fresh_token
+                    res = ensure_fresh_token(force=True, failed_access_token=used_token)
+                    if res.ok and res.access_token:
+                        continue
+                except Exception:
+                    pass
             if _is_rate_limited(resp) and attempt < 2:
                 raw_retry = resp.headers.get("Retry-After")
                 try:
@@ -132,6 +147,7 @@ class TraktClient:
                 except (TypeError, ValueError):
                     wait_secs = 4
                 time.sleep(wait_secs)
+                attempt += 1
                 continue
             return resp
         if last_resp is not None:
